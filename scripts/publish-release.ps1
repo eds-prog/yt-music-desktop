@@ -11,7 +11,12 @@ Set-Location $root
 $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 $tag = "v$ver"
 if (git status --porcelain) { throw "uncommitted changes: commit them first" }
-if (gh release view $tag 2>$null) { throw "release $tag already exists: bump the version in Cargo.toml" }
+# (PowerShell 5.1 turns a native command's stderr into an error under 'Stop')
+$ErrorActionPreference = 'Continue'
+gh release view $tag *> $null
+$exists = $LASTEXITCODE -eq 0
+$ErrorActionPreference = 'Stop'
+if ($exists) { throw "release $tag already exists: bump the version in Cargo.toml" }
 
 # the installer, built (and checked for personal paths) the usual way
 & (Join-Path $PSScriptRoot 'build-installer.ps1')
