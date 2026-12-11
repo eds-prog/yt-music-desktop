@@ -20,14 +20,14 @@ use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use tao::event::{Event, WindowEvent};
+use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::windows::{EventLoopBuilderExtWindows, IconExtWindows, WindowExtWindows};
 use tao::window::{Icon, WindowBuilder};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
-use webview2_com::WebResourceRequestedEventHandler;
+use webview2_com::{CallDevToolsProtocolMethodCompletedHandler, WebResourceRequestedEventHandler};
 use windows::Win32::System::Com::IStream;
 use windows::core::{HSTRING, Interface};
 use wry::{WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
@@ -176,6 +176,36 @@ fn install_blocking(webview: &WebView) -> Result<()> {
 }
 
 /// Low while minimized: WebView2 drops caches and trims its working set; audio keeps playing.
+/// While hidden: the page's JavaScript is collected now and then. A test with a song playing
+/// in the tray: JS heap 68 -> 47 MB, private memory 235 -> 222 MB, and it grows back as
+/// songs play, hence again every few minutes. (Chromium's "critical memory pressure" and
+/// trimming working sets gained nothing more.)
+const PURGE_FIRST: std::time::Duration = std::time::Duration::from_secs(20);
+const PURGE_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Full garbage collection of the page's JavaScript, through the DevTools protocol (no
+/// debug port needed). Collecting touches the whole heap and pulls it back into memory, so
+/// when done the loop re-applies the low memory target (UserEvent::Purged) to trim again.
+fn collect_js_garbage(webview: &WebView) {
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|result, _json| {
+        if let Err(e) = result {
+            log::warn!("JS garbage collection failed: {e}");
+        }
+        send(UserEvent::Purged);
+        Ok(())
+    }));
+    let r = unsafe {
+        webview.webview().CallDevToolsProtocolMethod(
+            windows::core::w!("HeapProfiler.collectGarbage"),
+            windows::core::w!("{}"),
+            &handler,
+        )
+    };
+    if let Err(e) = r {
+        log::warn!("couldn't ask for a JS garbage collection: {e}");
+    }
+}
+
 fn set_low_memory(webview: &WebView, low: bool) {
     let level = if low {
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
@@ -198,6 +228,8 @@ enum UserEvent {
     Menu(MenuEvent),
     Page(String),
     Media(media::Button),
+    /// A JS garbage collection finished.
+    Purged,
     /// From an update worker; `manual`: the user asked, so say how it went either way.
     Update { outcome: update::Outcome, manual: bool },
 }
@@ -473,6 +505,7 @@ fn main() -> Result<()> {
         hidden: false,
         minimized: false,
         mini: None,
+        next_purge: None,
     };
     app.track_geometry();
 
@@ -486,6 +519,15 @@ fn main() -> Result<()> {
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => app.purge_if_due(),
+            Event::UserEvent(UserEvent::Purged) => {
+                log::info!("page's JS memory collected");
+                if app.hidden {
+                    // the collection pulled the heap back in: trim again
+                    set_low_memory(&app.webview, false);
+                    set_low_memory(&app.webview, true);
+                }
+            }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => app.close(&mut settings, flow),
             Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
                 let now = app.window.is_minimized();
@@ -522,6 +564,10 @@ fn main() -> Result<()> {
             ),
             _ => {}
         }
+        // wake for the next cleanup while hidden
+        if let (ControlFlow::Wait, Some(at)) = (&*flow, app.next_purge) {
+            *flow = ControlFlow::WaitUntil(at);
+        }
     });
 }
 
@@ -538,6 +584,8 @@ struct App {
     minimized: bool,
     /// While the mini player is on: whether the window was maximized before.
     mini: Option<bool>,
+    /// While hidden: when to collect the page's JavaScript garbage next.
+    next_purge: Option<std::time::Instant>,
 }
 
 impl App {
@@ -575,11 +623,24 @@ impl App {
         set_low_memory(&self.webview, true);
         // nobody's watching: the song version or 144p (undone by show)
         run_js(&self.webview, "window.__ytmw?.trayAudio(true)");
+        // after the switch to audio only has settled
+        self.next_purge = Some(std::time::Instant::now() + PURGE_FIRST);
         self.hidden = true;
         log::info!("hidden to the tray");
     }
 
+    fn purge_if_due(&mut self) {
+        let Some(at) = self.next_purge else { return };
+        if !self.hidden {
+            self.next_purge = None;
+        } else if std::time::Instant::now() >= at {
+            collect_js_garbage(&self.webview);
+            self.next_purge = Some(std::time::Instant::now() + PURGE_EVERY);
+        }
+    }
+
     fn show(&mut self) {
+        self.next_purge = None;
         if self.hidden {
             self.window.set_visible(true);
             if let Err(e) = self.webview.set_visible(true) {
