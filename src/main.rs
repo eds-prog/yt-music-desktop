@@ -11,6 +11,7 @@
 mod dialog;
 mod media;
 mod state;
+mod update;
 
 use std::fs::File;
 use std::path::PathBuf;
@@ -197,6 +198,22 @@ enum UserEvent {
     Menu(MenuEvent),
     Page(String),
     Media(media::Button),
+    /// From an update worker; `manual`: the user asked, so say how it went either way.
+    Update { outcome: update::Outcome, manual: bool },
+}
+
+/// Runs an update step off the loop's thread and reports back.
+fn update_worker(manual: bool, step: impl FnOnce() -> update::Outcome + Send + 'static) {
+    let r = std::thread::Builder::new().name("update".into()).spawn(move || {
+        send(UserEvent::Update { outcome: step(), manual });
+    });
+    if let Err(e) = r {
+        log::error!("couldn't start the update thread: {e}");
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// For callbacks that run outside the loop (tray, menu, message hook) to reach it.
@@ -260,6 +277,7 @@ struct TrayMenu {
     next: MenuItem,
     prev: MenuItem,
     mini: MenuItem,
+    check_update: MenuItem,
     /// "When closing the window": ask / hide / quit, one ticked
     on_close: [(state::OnClose, CheckMenuItem); 3],
     quit: MenuItem,
@@ -282,6 +300,7 @@ fn build_tray(on_close: state::OnClose) -> Result<(TrayIcon, TrayMenu)> {
         next: MenuItem::new("Siguiente", true, None),
         prev: MenuItem::new("Anterior", true, None),
         mini: MenuItem::new("Mini reproductor", true, None),
+        check_update: MenuItem::new("Buscar actualizaciones", true, None),
         on_close: [
             choice(OnClose::Ask, "Preguntar"),
             choice(OnClose::Tray, "Ocultar en la bandeja (Solo audio)"),
@@ -305,6 +324,7 @@ fn build_tray(on_close: state::OnClose) -> Result<(TrayIcon, TrayMenu)> {
         &sep(),
         &items.mini,
         &on_close_menu,
+        &items.check_update,
         &sep(),
         &items.quit,
     ])?;
@@ -456,6 +476,13 @@ fn main() -> Result<()> {
     };
     app.track_geometry();
 
+    // updates: at most one look a day, in the background
+    if unix_now().saturating_sub(settings.last_update_check) >= 24 * 3600 {
+        settings.last_update_check = unix_now();
+        settings.save(&app.dir);
+        update_worker(false, update::check);
+    }
+
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
@@ -484,6 +511,7 @@ fn main() -> Result<()> {
             Event::UserEvent(UserEvent::Tray(_)) => {}
             Event::UserEvent(UserEvent::Menu(e)) => app.menu(&e, &mut settings, flow),
             Event::UserEvent(UserEvent::Page(body)) => app.page(&body),
+            Event::UserEvent(UserEvent::Update { outcome, manual }) => app.update(outcome, manual, &mut settings, flow),
             Event::UserEvent(UserEvent::Media(b)) => run_js(
                 &app.webview,
                 match b {
@@ -644,6 +672,7 @@ impl App {
             Show,
             Js(&'static str),
             Mini,
+            CheckUpdate,
             OnClose(state::OnClose),
             Quit,
         }
@@ -661,6 +690,8 @@ impl App {
                 Action::Js("window.__ytmw?.prev()")
             } else if id == items.mini.id() {
                 Action::Mini
+            } else if id == items.check_update.id() {
+                Action::CheckUpdate
             } else if let Some((v, _)) = items.on_close.iter().find(|(_, i)| id == i.id()) {
                 Action::OnClose(*v)
             } else if id == items.quit.id() {
@@ -676,6 +707,7 @@ impl App {
                 self.show();
                 run_js(&self.webview, "window.__ytmw?.toggleMini()");
             }
+            Action::CheckUpdate => update_worker(true, update::check),
             Action::OnClose(v) => {
                 // a click flips the item it hit; tick exactly the chosen one
                 if let Some((_, items)) = &self.tray {
@@ -686,6 +718,49 @@ impl App {
                 log::info!("on close: {v:?}");
             }
             Action::Quit => self.quit(settings, flow),
+        }
+    }
+
+    /// The window as a dialog's owner, unless hidden (a dialog then stands on its own).
+    fn owner(&self) -> Option<isize> {
+        (!self.hidden).then(|| self.window.hwnd())
+    }
+
+    fn update(&mut self, outcome: update::Outcome, manual: bool, settings: &mut state::Settings, flow: &mut ControlFlow) {
+        use update::Outcome;
+        match outcome {
+            Outcome::Available(r) => {
+                log::info!("update available: {}", r.version);
+                if dialog::ask_update(self.owner(), &r.version, &r.notes) {
+                    update_worker(true, move || update::fetch(&r));
+                } else {
+                    log::info!("update {} put off", r.version);
+                }
+            }
+            Outcome::UpToDate => {
+                if manual {
+                    let msg = format!("Tienes la versión {}, que es la más reciente.", env!("CARGO_PKG_VERSION"));
+                    dialog::info(self.owner(), "YT Music está al día", &msg);
+                }
+            }
+            Outcome::Ready(path) => match update::install(&path) {
+                Ok(()) => {
+                    log::info!("installer started, quitting for it");
+                    self.quit(settings, flow);
+                }
+                Err(e) => {
+                    log::error!("{e}");
+                    dialog::info(self.owner(), "No se pudo instalar la actualización", &e);
+                }
+            },
+            Outcome::Failed(e) => {
+                log::warn!("update: {e}");
+                if manual {
+                    dialog::info(self.owner(), "No se pudo actualizar", &format!("{e}
+
+Se volverá a intentar mañana."));
+                }
+            }
         }
     }
 

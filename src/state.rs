@@ -38,6 +38,8 @@ impl OnClose {
 pub struct Settings {
     pub window: Option<Geometry>,
     pub on_close: OnClose,
+    /// When updates were last looked for (seconds since 1970), to look at most once a day.
+    pub last_update_check: u64,
 }
 
 fn file(dir: &Path) -> PathBuf {
@@ -72,6 +74,7 @@ impl Settings {
                         _ => OnClose::Ask,
                     }
                 }
+                "last_update_check" => s.last_update_check = v.parse().unwrap_or(0),
                 // 0.2.0's setting, never chosen by the user (it defaulted on): ask instead
                 "close_to_tray" => {}
                 other => log::debug!("settings: unknown key {other}"),
@@ -86,7 +89,7 @@ impl Settings {
     }
 
     pub fn save(&self, dir: &Path) {
-        let mut out = format!("on_close={}\n", self.on_close.as_str());
+        let mut out = format!("on_close={}\nlast_update_check={}\n", self.on_close.as_str(), self.last_update_check);
         if let Some(g) = self.window {
             out += &format!(
                 "x={}\ny={}\nwidth={}\nheight={}\nmaximized={}\n",

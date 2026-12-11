@@ -1,4 +1,4 @@
-; YT Music (ytm_webview) installer. Build with scripts\build-installer.ps1, which passes
+﻿; YT Music (ytm_webview) installer. Build with scripts\build-installer.ps1, which passes
 ; AppVersion from Cargo.toml. Installs for the current user only: no administrator needed.
 
 #ifndef AppVersion
@@ -61,8 +61,15 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 [Run]
 Filename: "{tmp}\MicrosoftEdgeWebview2Setup.exe"; Parameters: "/silent /install"; StatusMsg: "{cm:WebView2Install}"; Flags: waituntilterminated; Check: NeedsWebView2
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+; the app's own updater runs this silently with /UPDATE: start the new version afterwards
+Filename: "{app}\{#AppExe}"; Flags: nowait; Check: IsAppUpdate
 
 [Code]
+function IsAppUpdate: Boolean;
+begin
+  Result := WizardSilent and (Pos('/UPDATE', UpperCase(GetCmdTail)) > 0);
+end;
+
 const
   WebView2Key = 'Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
 

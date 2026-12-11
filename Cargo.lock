@@ -2916,12 +2916,13 @@ dependencies = [
 
 [[package]]
 name = "ytm_webview"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "env_logger",
  "log",
  "serde_json",
+ "sha2",
  "tao",
  "tray-icon",
  "webview2-com",
