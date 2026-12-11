@@ -99,6 +99,19 @@
     localStorage.setItem(KEY, audioOnly ? '1' : '0');
     apply('toggle');
   };
+  // Hidden to the tray: audio only for as long as it's hidden, unless it already was.
+  // Not saved, so the user's own choice is what the next start gets.
+  let trayForced = false;
+  const trayAudio = (on) => {
+    if (on && !audioOnly) {
+      audioOnly = trayForced = true;
+      apply('toggle');
+    } else if (!on && trayForced) {
+      audioOnly = trayForced = false;
+      apply('toggle');
+    } else return;
+    post({ ev: 'tray-audio', on });
+  };
   const css = document.createElement('style');
   // Audio only: the video's column shrinks to nothing (not display:none, which could stop
   // the player) and Up next / Lyrics / Related take the whole width.
@@ -192,6 +205,7 @@
     next: () => click('ytmusic-player-bar .next-button'),
     prev: () => click('ytmusic-player-bar .previous-button'),
     toggleMini: () => setMini(!mini),
+    trayAudio,
     setMini,
   };
 

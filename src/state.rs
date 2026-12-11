@@ -1,4 +1,4 @@
-//! What the app remembers between runs: the window's place and size, and the tray setting.
+//! What the app remembers between runs: the window's place and size, and what closing does.
 //! A plain `key=value` file in the data folder; a missing or broken file means defaults.
 
 use std::path::{Path, PathBuf};
@@ -13,17 +13,31 @@ pub struct Geometry {
     pub maximized: bool,
 }
 
-#[derive(Clone, Debug)]
-pub struct Settings {
-    pub window: Option<Geometry>,
-    /// Closing the window hides it to the tray (music keeps playing) instead of quitting.
-    pub close_to_tray: bool,
+/// What closing the window does.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum OnClose {
+    /// Ask each time: hide to the tray or quit.
+    #[default]
+    Ask,
+    /// Hide to the tray; the music keeps playing (audio only).
+    Tray,
+    Quit,
 }
 
-impl Default for Settings {
-    fn default() -> Self {
-        Settings { window: None, close_to_tray: true }
+impl OnClose {
+    fn as_str(self) -> &'static str {
+        match self {
+            OnClose::Ask => "ask",
+            OnClose::Tray => "tray",
+            OnClose::Quit => "quit",
+        }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Settings {
+    pub window: Option<Geometry>,
+    pub on_close: OnClose,
 }
 
 fn file(dir: &Path) -> PathBuf {
@@ -51,7 +65,15 @@ impl Settings {
                 "width" => w = v.parse().ok(),
                 "height" => h = v.parse().ok(),
                 "maximized" => max = v == "true",
-                "close_to_tray" => s.close_to_tray = v != "false",
+                "on_close" => {
+                    s.on_close = match v {
+                        "tray" => OnClose::Tray,
+                        "quit" => OnClose::Quit,
+                        _ => OnClose::Ask,
+                    }
+                }
+                // 0.2.0's setting, never chosen by the user (it defaulted on): ask instead
+                "close_to_tray" => {}
                 other => log::debug!("settings: unknown key {other}"),
             }
         }
@@ -64,7 +86,7 @@ impl Settings {
     }
 
     pub fn save(&self, dir: &Path) {
-        let mut out = format!("close_to_tray={}\n", self.close_to_tray);
+        let mut out = format!("on_close={}\n", self.on_close.as_str());
         if let Some(g) = self.window {
             out += &format!(
                 "x={}\ny={}\nwidth={}\nheight={}\nmaximized={}\n",

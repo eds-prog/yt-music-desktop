@@ -8,6 +8,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod dialog;
 mod media;
 mod state;
 
@@ -22,7 +23,7 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::windows::{EventLoopBuilderExtWindows, IconExtWindows, WindowExtWindows};
 use tao::window::{Icon, WindowBuilder};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::WebResourceRequestedEventHandler;
@@ -259,20 +260,40 @@ struct TrayMenu {
     next: MenuItem,
     prev: MenuItem,
     mini: MenuItem,
-    close_to_tray: CheckMenuItem,
+    /// "When closing the window": ask / hide / quit, one ticked
+    on_close: [(state::OnClose, CheckMenuItem); 3],
     quit: MenuItem,
 }
 
-fn build_tray(close_to_tray: bool) -> Result<(TrayIcon, TrayMenu)> {
+impl TrayMenu {
+    fn tick_on_close(&self, now: state::OnClose) {
+        for (v, item) in &self.on_close {
+            item.set_checked(*v == now);
+        }
+    }
+}
+
+fn build_tray(on_close: state::OnClose) -> Result<(TrayIcon, TrayMenu)> {
+    use state::OnClose;
+    let choice = |v: OnClose, text: &str| (v, CheckMenuItem::new(text, true, v == on_close, None));
     let items = TrayMenu {
         show: MenuItem::new("Mostrar YT Music", true, None),
         play: MenuItem::new("Reproducir / Pausar", true, None),
         next: MenuItem::new("Siguiente", true, None),
         prev: MenuItem::new("Anterior", true, None),
         mini: MenuItem::new("Mini reproductor", true, None),
-        close_to_tray: CheckMenuItem::new("Cerrar a la bandeja", true, close_to_tray, None),
+        on_close: [
+            choice(OnClose::Ask, "Preguntar"),
+            choice(OnClose::Tray, "Ocultar en la bandeja (Solo audio)"),
+            choice(OnClose::Quit, "Cerrar la aplicación"),
+        ],
         quit: MenuItem::new("Salir", true, None),
     };
+    let on_close_menu = Submenu::with_items(
+        "Al cerrar la ventana",
+        true,
+        &[&items.on_close[0].1, &items.on_close[1].1, &items.on_close[2].1],
+    )?;
     let menu = Menu::new();
     let sep = || PredefinedMenuItem::separator();
     menu.append_items(&[
@@ -283,7 +304,7 @@ fn build_tray(close_to_tray: bool) -> Result<(TrayIcon, TrayMenu)> {
         &items.prev,
         &sep(),
         &items.mini,
-        &items.close_to_tray,
+        &on_close_menu,
         &sep(),
         &items.quit,
     ])?;
@@ -406,7 +427,7 @@ fn main() -> Result<()> {
     }
 
     // without a tray the app still works; closing then quits, as there'd be no way back
-    let tray = match build_tray(settings.close_to_tray) {
+    let tray = match build_tray(settings.on_close) {
         Ok(t) => Some(t),
         Err(e) => {
             log::error!("no tray icon: {e:#}");
@@ -438,14 +459,7 @@ fn main() -> Result<()> {
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                if settings.close_to_tray && app.tray.is_some() {
-                    app.hide();
-                    app.save(&mut settings);
-                } else {
-                    app.quit(&mut settings, flow);
-                }
-            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => app.close(&mut settings, flow),
             Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
                 let now = app.window.is_minimized();
                 if now != app.minimized {
@@ -531,6 +545,8 @@ impl App {
             log::warn!("couldn't hide the view: {e}");
         }
         set_low_memory(&self.webview, true);
+        // nobody's watching: the song version or 144p (undone by show)
+        run_js(&self.webview, "window.__ytmw?.trayAudio(true)");
         self.hidden = true;
         log::info!("hidden to the tray");
     }
@@ -542,6 +558,7 @@ impl App {
                 log::warn!("couldn't show the view: {e}");
             }
             self.hidden = false;
+            run_js(&self.webview, "window.__ytmw?.trayAudio(false)");
         }
         if self.window.is_minimized() {
             self.window.set_minimized(false);
@@ -549,6 +566,36 @@ impl App {
         set_low_memory(&self.webview, false);
         self.minimized = false;
         self.window.set_focus();
+    }
+
+    /// The window's X (or Alt+F4): hide, quit or ask, as set.
+    fn close(&mut self, settings: &mut state::Settings, flow: &mut ControlFlow) {
+        use state::OnClose;
+        // no tray, no way back from hiding
+        let choice = if self.tray.is_none() { OnClose::Quit } else { settings.on_close };
+        let choice = match choice {
+            OnClose::Ask => match dialog::ask_close(self.window.hwnd()) {
+                (dialog::CloseChoice::Cancel, _) => return,
+                (c, remember) => {
+                    let c = if c == dialog::CloseChoice::Quit { OnClose::Quit } else { OnClose::Tray };
+                    if remember {
+                        settings.on_close = c;
+                        if let Some((_, items)) = &self.tray {
+                            items.tick_on_close(c);
+                        }
+                        log::info!("on close, from now on: {c:?}");
+                    }
+                    c
+                }
+            },
+            c => c,
+        };
+        if choice == OnClose::Quit {
+            self.quit(settings, flow);
+        } else {
+            self.hide();
+            self.save(settings);
+        }
     }
 
     fn quit(&mut self, settings: &mut state::Settings, flow: &mut ControlFlow) {
@@ -597,7 +644,7 @@ impl App {
             Show,
             Js(&'static str),
             Mini,
-            CloseToTray(bool),
+            OnClose(state::OnClose),
             Quit,
         }
         // decide first, so the borrow of the menu items ends before acting on self
@@ -614,8 +661,8 @@ impl App {
                 Action::Js("window.__ytmw?.prev()")
             } else if id == items.mini.id() {
                 Action::Mini
-            } else if id == items.close_to_tray.id() {
-                Action::CloseToTray(items.close_to_tray.is_checked())
+            } else if let Some((v, _)) = items.on_close.iter().find(|(_, i)| id == i.id()) {
+                Action::OnClose(*v)
             } else if id == items.quit.id() {
                 Action::Quit
             } else {
@@ -629,10 +676,14 @@ impl App {
                 self.show();
                 run_js(&self.webview, "window.__ytmw?.toggleMini()");
             }
-            Action::CloseToTray(on) => {
-                settings.close_to_tray = on;
+            Action::OnClose(v) => {
+                // a click flips the item it hit; tick exactly the chosen one
+                if let Some((_, items)) = &self.tray {
+                    items.tick_on_close(v);
+                }
+                settings.on_close = v;
                 self.save(settings);
-                log::info!("close to tray: {on}");
+                log::info!("on close: {v:?}");
             }
             Action::Quit => self.quit(settings, flow),
         }
