@@ -244,6 +244,16 @@ fn update_worker(manual: bool, step: impl FnOnce() -> update::Outcome + Send + '
     }
 }
 
+/// The body of the "new version" question.
+fn update_text(notes: &str) -> String {
+    let notes: String = notes.chars().take(600).collect();
+    if notes.trim().is_empty() {
+        format!("Tienes la versión {}.", env!("CARGO_PKG_VERSION"))
+    } else {
+        format!("Tienes la versión {}. Novedades:\n\n{}", env!("CARGO_PKG_VERSION"), notes.trim())
+    }
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -432,6 +442,8 @@ fn main() -> Result<()> {
     };
     let mut wb = WindowBuilder::new()
         .with_title("YT Music")
+        // dark title bar, like the page under it
+        .with_theme(Some(tao::window::Theme::Dark))
         .with_window_icon(icon)
         .with_inner_size(LogicalSize::new(1280.0, 800.0))
         .with_min_inner_size(MIN_SIZE);
@@ -506,6 +518,8 @@ fn main() -> Result<()> {
         minimized: false,
         mini: None,
         next_purge: None,
+        asking: None,
+        pending_update: None,
     };
     app.track_geometry();
 
@@ -519,7 +533,10 @@ fn main() -> Result<()> {
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
-            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => app.purge_if_due(),
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
+                app.purge_if_due();
+                app.ask_timed_out(&mut settings, flow);
+            }
             Event::UserEvent(UserEvent::Purged) => {
                 log::info!("page's JS memory collected");
                 if app.hidden {
@@ -552,7 +569,7 @@ fn main() -> Result<()> {
             }
             Event::UserEvent(UserEvent::Tray(_)) => {}
             Event::UserEvent(UserEvent::Menu(e)) => app.menu(&e, &mut settings, flow),
-            Event::UserEvent(UserEvent::Page(body)) => app.page(&body),
+            Event::UserEvent(UserEvent::Page(body)) => app.page(&body, &mut settings, flow),
             Event::UserEvent(UserEvent::Update { outcome, manual }) => app.update(outcome, manual, &mut settings, flow),
             Event::UserEvent(UserEvent::Media(b)) => run_js(
                 &app.webview,
@@ -564,12 +581,30 @@ fn main() -> Result<()> {
             ),
             _ => {}
         }
-        // wake for the next cleanup while hidden
-        if let (ControlFlow::Wait, Some(at)) = (&*flow, app.next_purge) {
+        // wake for the next cleanup while hidden, or to check a question came up
+        let ask_deadline = app.asking.as_ref().filter(|a| !a.shown).map(|a| a.deadline);
+        let wake = [app.next_purge, ask_deadline].into_iter().flatten().min();
+        if let (ControlFlow::Wait, Some(at)) = (&*flow, wake) {
             *flow = ControlFlow::WaitUntil(at);
         }
     });
 }
+
+/// A question shown in the page (dialog drawn by page.js in YouTube Music's style).
+enum Ask {
+    Close,
+    Update(update::Release),
+    Info { title: String, text: String },
+}
+
+struct Asking {
+    ask: Ask,
+    /// The page hasn't said the dialog is up by then: ask with a Windows dialog instead.
+    deadline: std::time::Instant,
+    shown: bool,
+}
+
+const ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 struct App {
     media: Option<media::Media>,
@@ -586,6 +621,10 @@ struct App {
     mini: Option<bool>,
     /// While hidden: when to collect the page's JavaScript garbage next.
     next_purge: Option<std::time::Instant>,
+    /// The question on screen, if any.
+    asking: Option<Asking>,
+    /// An update found while hidden: offered when the window shows again.
+    pending_update: Option<update::Release>,
 }
 
 impl App {
@@ -655,35 +694,128 @@ impl App {
         set_low_memory(&self.webview, false);
         self.minimized = false;
         self.window.set_focus();
+        if self.asking.is_none() {
+            if let Some(r) = self.pending_update.take() {
+                self.ask(Ask::Update(r));
+            }
+        }
     }
 
     /// The window's X (or Alt+F4): hide, quit or ask, as set.
     fn close(&mut self, settings: &mut state::Settings, flow: &mut ControlFlow) {
         use state::OnClose;
         // no tray, no way back from hiding
-        let choice = if self.tray.is_none() { OnClose::Quit } else { settings.on_close };
-        let choice = match choice {
-            OnClose::Ask => match dialog::ask_close(self.window.hwnd()) {
-                (dialog::CloseChoice::Cancel, _) => return,
-                (c, remember) => {
-                    let c = if c == dialog::CloseChoice::Quit { OnClose::Quit } else { OnClose::Tray };
-                    if remember {
-                        settings.on_close = c;
-                        if let Some((_, items)) = &self.tray {
-                            items.tick_on_close(c);
-                        }
-                        log::info!("on close, from now on: {c:?}");
-                    }
-                    c
-                }
-            },
-            c => c,
-        };
+        match if self.tray.is_none() { OnClose::Quit } else { settings.on_close } {
+            // a question already up: the X again changes nothing
+            OnClose::Ask if self.asking.is_some() => {}
+            OnClose::Ask => self.ask(Ask::Close),
+            c => self.finish_close(c, false, settings, flow),
+        }
+    }
+
+    /// The answer to "close": `remember` = "don't ask again" was ticked.
+    fn finish_close(
+        &mut self,
+        choice: state::OnClose,
+        remember: bool,
+        settings: &mut state::Settings,
+        flow: &mut ControlFlow,
+    ) {
+        use state::OnClose;
+        if remember {
+            settings.on_close = choice;
+            if let Some((_, items)) = &self.tray {
+                items.tick_on_close(choice);
+            }
+            log::info!("on close, from now on: {choice:?}");
+        }
         if choice == OnClose::Quit {
             self.quit(settings, flow);
         } else {
             self.hide();
             self.save(settings);
+        }
+    }
+
+    /// Shows a question in the page, the window shown and out of the mini player first.
+    fn ask(&mut self, ask: Ask) {
+        use serde_json::json;
+        if self.hidden || self.minimized {
+            self.show();
+        }
+        if self.mini.is_some() {
+            run_js(&self.webview, "window.__ytmw?.setMini(false)");
+        }
+        let spec = match &ask {
+            Ask::Close => json!({
+                "id": "close",
+                "title": "¿Qué quieres hacer?",
+                "text": "Al ocultarlo en la bandeja, la música sigue sonando en modo Solo audio, que gasta menos.",
+                "options": [
+                    { "value": "tray", "primary": true, "label": "Ocultar en la bandeja",
+                      "sub": "La música sigue sonando. Para volver, haz clic en el icono junto al reloj." },
+                    { "value": "quit", "label": "Cerrar la aplicación", "sub": "La música se detiene." }
+                ],
+                "check": "No volver a preguntar (se puede cambiar en el menú del icono de la bandeja)",
+                "cancel": "Cancelar"
+            }),
+            Ask::Update(r) => json!({
+                "id": "update",
+                "title": format!("Hay una nueva versión de YT Music: {}", r.version),
+                "text": update_text(&r.notes),
+                "options": [
+                    { "value": "update", "primary": true, "label": "Actualizar ahora",
+                      "sub": "Se descarga, se instala y la aplicación se vuelve a abrir (unos segundos)." },
+                    { "value": "later", "label": "Más tarde" }
+                ]
+            }),
+            Ask::Info { title, text } => json!({
+                "id": "info", "title": title, "text": text, "options": [], "cancel": "Cerrar"
+            }),
+        };
+        run_js(&self.webview, &format!("window.__ytmw?.ask({spec})"));
+        self.asking = Some(Asking { ask, deadline: std::time::Instant::now() + ASK_TIMEOUT, shown: false });
+    }
+
+    /// The page never put the question up (busy, not loaded): ask with a Windows dialog.
+    fn ask_timed_out(&mut self, settings: &mut state::Settings, flow: &mut ControlFlow) {
+        let due = self.asking.as_ref().is_some_and(|a| !a.shown && std::time::Instant::now() >= a.deadline);
+        if !due {
+            return;
+        }
+        let Some(asking) = self.asking.take() else { return };
+        log::warn!("the page didn't show the question in time: Windows dialog instead");
+        // in case it comes up late
+        run_js(&self.webview, "document.getElementById('ytmw-dlg')?.remove()");
+        match asking.ask {
+            Ask::Close => match dialog::ask_close(self.window.hwnd()) {
+                (dialog::CloseChoice::Cancel, _) => {}
+                (c, remember) => {
+                    let c = if c == dialog::CloseChoice::Quit { state::OnClose::Quit } else { state::OnClose::Tray };
+                    self.finish_close(c, remember, settings, flow);
+                }
+            },
+            Ask::Update(r) => {
+                if dialog::ask_update(self.owner(), &r.version, &r.notes) {
+                    update_worker(true, move || update::fetch(&r));
+                }
+            }
+            Ask::Info { title, text } => dialog::info(self.owner(), &title, &text),
+        }
+    }
+
+    /// The page's answer to the question on screen.
+    fn answered(&mut self, value: Option<&str>, checked: bool, settings: &mut state::Settings, flow: &mut ControlFlow) {
+        let Some(asking) = self.asking.take() else {
+            log::warn!("an answer with no question up: {value:?}");
+            return;
+        };
+        match (asking.ask, value) {
+            (Ask::Close, Some("tray")) => self.finish_close(state::OnClose::Tray, checked, settings, flow),
+            (Ask::Close, Some("quit")) => self.finish_close(state::OnClose::Quit, checked, settings, flow),
+            (Ask::Update(r), Some("update")) => update_worker(true, move || update::fetch(&r)),
+            (Ask::Update(r), _) => log::info!("update {} put off", r.version),
+            _ => {}
         }
     }
 
@@ -792,16 +924,17 @@ impl App {
         match outcome {
             Outcome::Available(r) => {
                 log::info!("update available: {}", r.version);
-                if dialog::ask_update(self.owner(), &r.version, &r.notes) {
-                    update_worker(true, move || update::fetch(&r));
+                // found in the background while hidden: offer it when the window comes back
+                if (self.hidden && !manual) || self.asking.is_some() {
+                    self.pending_update = Some(r);
                 } else {
-                    log::info!("update {} put off", r.version);
+                    self.ask(Ask::Update(r));
                 }
             }
             Outcome::UpToDate => {
                 if manual {
                     let msg = format!("Tienes la versión {}, que es la más reciente.", env!("CARGO_PKG_VERSION"));
-                    dialog::info(self.owner(), "YT Music está al día", &msg);
+                    self.info("YT Music está al día", &msg);
                 }
             }
             Outcome::Ready(path) => match update::install(&path) {
@@ -811,22 +944,29 @@ impl App {
                 }
                 Err(e) => {
                     log::error!("{e}");
-                    dialog::info(self.owner(), "No se pudo instalar la actualización", &e);
+                    self.info("No se pudo instalar la actualización", &e);
                 }
             },
             Outcome::Failed(e) => {
                 log::warn!("update: {e}");
                 if manual {
-                    dialog::info(self.owner(), "No se pudo actualizar", &format!("{e}
-
-Se volverá a intentar mañana."));
+                    self.info("No se pudo actualizar", &format!("{e}\n\nSe volverá a intentar mañana."));
                 }
             }
         }
     }
 
+    /// A message the user asked for (update check results).
+    fn info(&mut self, title: &str, text: &str) {
+        if self.asking.is_some() {
+            log::info!("{title}: {text}");
+        } else {
+            self.ask(Ask::Info { title: title.into(), text: text.into() });
+        }
+    }
+
     /// A message from the page script.
-    fn page(&mut self, body: &str) {
+    fn page(&mut self, body: &str, settings: &mut state::Settings, flow: &mut ControlFlow) {
         let msg: serde_json::Value = match serde_json::from_str(body) {
             Ok(v) => v,
             Err(e) => {
@@ -836,6 +976,17 @@ Se volverá a intentar mañana."));
         };
         let text = |k: &str| msg.get(k).and_then(|v| v.as_str()).unwrap_or("");
         match text("ev") {
+            "asking" => {
+                if let Some(a) = &mut self.asking {
+                    a.shown = true;
+                }
+            }
+            "answer" => self.answered(
+                msg.get("value").and_then(|v| v.as_str()),
+                msg.get("checked").and_then(|v| v.as_bool()).unwrap_or(false),
+                settings,
+                flow,
+            ),
             "mini" => self.set_mini(msg.get("on").and_then(|v| v.as_bool()).unwrap_or(false)),
             "meta" => {
                 let (title, artist) = (text("title"), text("artist"));

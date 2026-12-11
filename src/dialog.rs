@@ -1,4 +1,5 @@
-//! The app's questions (close: tray or quit; install an update?) as Windows task dialogs.
+//! Windows task dialogs for the app's questions: the fallback when the page can't show its
+//! own (page.js `ask`), e.g. while it is still loading or busy.
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -91,12 +92,7 @@ pub fn ask_close(hwnd: isize) -> (CloseChoice, bool) {
 
 /// A newer version is out: install it now?
 pub fn ask_update(hwnd: Option<isize>, version: &str, notes: &str) -> bool {
-    let notes: String = notes.chars().take(600).collect();
-    let content = if notes.is_empty() {
-        format!("Tienes la versión {}.", env!("CARGO_PKG_VERSION"))
-    } else {
-        format!("Tienes la versión {}. Novedades:\n\n{notes}", env!("CARGO_PKG_VERSION"))
-    };
+    let content = crate::update_text(notes);
     show(
         hwnd,
         &format!("Hay una nueva versión de YT Music: {version}"),

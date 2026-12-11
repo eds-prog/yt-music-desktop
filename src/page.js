@@ -200,6 +200,85 @@
     if (el) el.click();
     else post({ ev: 'missing', sel });
   };
+  // ---- The app's questions (close: tray or quit; install an update?) drawn in the page,
+  // in YouTube Music's dark style. The app sends the text; the choice goes back as
+  // {ev:'answer', id, value, checked}, value null for cancel. 'asking' tells the app the
+  // dialog is up (without it, the app falls back to a Windows dialog).
+  const dlgCss = document.createElement('style');
+  dlgCss.textContent = `
+    #ytmw-dlg { position: fixed; inset: 0; z-index: 2147483647; display: flex; align-items: center;
+      justify-content: center; background: rgba(0,0,0,.6); font-family: Roboto, Arial, sans-serif; }
+    #ytmw-dlg .box { background: #212121; color: #fff; border-radius: 12px; width: min(440px, calc(100vw - 32px));
+      max-height: calc(100vh - 32px); overflow: auto; padding: 24px; box-sizing: border-box;
+      box-shadow: 0 16px 48px rgba(0,0,0,.6); }
+    #ytmw-dlg h2 { margin: 0 0 8px; font-size: 20px; font-weight: 500; }
+    #ytmw-dlg p { margin: 0 0 20px; font-size: 14px; line-height: 20px; color: #aaa; white-space: pre-line; }
+    #ytmw-dlg .opt { display: block; width: 100%; text-align: left; background: rgba(255,255,255,.06); color: #fff;
+      border: 1px solid transparent; border-radius: 8px; padding: 12px 16px; margin: 0 0 8px; cursor: pointer;
+      font: inherit; outline: none; }
+    #ytmw-dlg .opt:hover, #ytmw-dlg .opt:focus-visible { background: rgba(255,255,255,.12); }
+    #ytmw-dlg .opt.primary { border-color: rgba(255,255,255,.35); }
+    #ytmw-dlg .opt b { display: block; font-size: 15px; font-weight: 500; }
+    #ytmw-dlg .opt span { display: block; font-size: 13px; color: #aaa; margin-top: 2px; }
+    #ytmw-dlg .foot { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+    #ytmw-dlg label { flex: 1; display: flex; gap: 8px; align-items: flex-start; font-size: 13px; color: #aaa; cursor: pointer; }
+    #ytmw-dlg input { accent-color: #fff; margin: 2px 0 0; }
+    #ytmw-dlg .cancel { margin-left: auto; background: none; color: #fff; border: 0; border-radius: 18px;
+      padding: 9px 16px; font: 500 14px Roboto, Arial, sans-serif; cursor: pointer; outline: none; }
+    #ytmw-dlg .cancel:hover, #ytmw-dlg .cancel:focus-visible { background: rgba(255,255,255,.1); }`;
+  const ask = (spec) => {
+    document.getElementById('ytmw-dlg')?.remove();
+    if (!dlgCss.isConnected) document.head.appendChild(dlgCss);
+    const el = (tag, cls, text) => {
+      const e = document.createElement(tag);
+      if (cls) e.className = cls;
+      if (text != null) e.textContent = text;
+      return e;
+    };
+    const root = el('div');
+    root.id = 'ytmw-dlg';
+    const box = el('div', 'box');
+    box.setAttribute('role', 'dialog');
+    box.append(el('h2', null, spec.title), el('p', null, spec.text));
+    let check = null;
+    const done = (value) => {
+      document.removeEventListener('keydown', onKey, true);
+      root.remove();
+      post({ ev: 'answer', id: spec.id, value, checked: !!check?.checked });
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(null); }
+    };
+    for (const o of spec.options) {
+      const b = el('button', 'opt' + (o.primary ? ' primary' : ''));
+      b.append(el('b', null, o.label));
+      if (o.sub) b.append(el('span', null, o.sub));
+      b.addEventListener('click', (e) => { e.stopPropagation(); done(o.value); });
+      box.append(b);
+    }
+    const foot = el('div', 'foot');
+    if (spec.check) {
+      const label = el('label');
+      check = el('input');
+      check.type = 'checkbox';
+      label.append(check, el('span', null, spec.check));
+      foot.append(label);
+    }
+    if (spec.cancel) {
+      const c = el('button', 'cancel', spec.cancel);
+      c.addEventListener('click', (e) => { e.stopPropagation(); done(null); });
+      foot.append(c);
+    }
+    box.append(foot);
+    root.append(box);
+    // a click beside the box cancels, as with YouTube Music's own dialogs
+    root.addEventListener('click', (e) => { if (e.target === root) done(null); });
+    document.addEventListener('keydown', onKey, true);
+    (document.body || document.documentElement).append(root);
+    box.querySelector('.opt')?.focus();
+    post({ ev: 'asking', id: spec.id });
+  };
+
   window.__ytmw = {
     playPause: () => click('ytmusic-player-bar #play-pause-button'),
     next: () => click('ytmusic-player-bar .next-button'),
@@ -207,6 +286,7 @@
     toggleMini: () => setMini(!mini),
     trayAudio,
     setMini,
+    ask,
   };
 
   // ---- Now playing, for the tray tooltip: YouTube Music fills navigator.mediaSession
