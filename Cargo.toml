@@ -1,0 +1,25 @@
+[package]
+name = "ytm_webview"
+version = "0.1.5"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+env_logger = "0.11.13"
+log = "0.4.35"
+tao = "0.38.0"
+webview2-com = "0.39.1"
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+wry = "0.58.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+# (source paths in the exe are remapped by scripts\build-installer.ps1: trim-paths is
+# still unstable in Cargo 1.97)
+
+[build-dependencies]
+winresource = "0.1.34"

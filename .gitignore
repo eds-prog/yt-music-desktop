@@ -1,0 +1,4 @@
+/target
+/dist
+# fetched by scripts/build-installer.ps1
+/installer/MicrosoftEdgeWebview2Setup.exe
