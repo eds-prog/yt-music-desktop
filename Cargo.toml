@@ -1,15 +1,17 @@
 [package]
 name = "ytm_webview"
-version = "0.1.5"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
 env_logger = "0.11.13"
 log = "0.4.35"
+serde_json = "1.0.157"
 tao = "0.38.0"
+tray-icon = "0.28.0"
 webview2-com = "0.39.1"
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_Security", "Win32_System_WinRT", "Media", "Foundation", "Storage_Streams"] }
 wry = "0.58.2"
 
 [profile.release]

@@ -8,16 +8,22 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod media;
+mod state;
+
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
-use tao::dpi::LogicalSize;
+use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::platform::windows::IconExtWindows;
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::platform::windows::{EventLoopBuilderExtWindows, IconExtWindows, WindowExtWindows};
 use tao::window::{Icon, WindowBuilder};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::WebResourceRequestedEventHandler;
 use windows::Win32::System::Com::IStream;
@@ -32,9 +38,11 @@ const BROWSER_ARGS: &str = concat!(
     // the two changes that remove most of the extra processes
     "--renderer-process-limit=1 --in-process-gpu ",
     // network, storage and audio services as threads of the browser process, not processes
-    "--enable-features=NetworkServiceInProcess2,HardwareMediaKeyHandling ",
+    "--enable-features=NetworkServiceInProcess2 ",
     // (one list: Chromium keeps only the last --disable-features)
     "--disable-features=AudioServiceOutOfProcess,StorageServiceOutOfProcess,",
+    // the window has its own media panel entry (media.rs): no second one from the engine
+    "HardwareMediaKeyHandling,",
     // ...and features a music player never needs
     "msWebOOUI,msPdfOOUI,msSmartScreenProtection,SpareRendererForSitePerProcess,",
     "BackForwardCache,Translate,OptimizationHints,AutofillServerCommunication,MediaRouter,",
@@ -87,205 +95,7 @@ static BLOCKED_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Runs before YouTube's own scripts in every page: removes ads from the player's data and
 /// reports how long each song takes to start (to the log, for comparing with Brave).
-const INIT_SCRIPT: &str = r#"
-(() => {
-  const KEYS = ['adPlacements', 'playerAds', 'adSlots', 'adBreakHeartbeatParams'];
-  const prune = (o) => {
-    if (o && typeof o === 'object') {
-      for (const k of KEYS) if (k in o) delete o[k];
-      if (o.playerResponse && typeof o.playerResponse === 'object') prune(o.playerResponse);
-    }
-    return o;
-  };
-  const parse = JSON.parse;
-  JSON.parse = function (...a) { return prune(parse.apply(this, a)); };
-  const json = Response.prototype.json;
-  Response.prototype.json = function () { return json.call(this).then(prune); };
-  let initial;
-  Object.defineProperty(window, 'ytInitialPlayerResponse', {
-    configurable: true, get: () => initial, set: (v) => { initial = prune(v); },
-  });
-
-  if (window.top !== window) return;
-  const post = (o) => window.ipc.postMessage(JSON.stringify(o));
-
-  // ---- Audio only: the song version where there is one; otherwise the lowest video
-  // quality, hidden behind the cover. Remembered across restarts.
-  const KEY = 'ytmw-audio-only';
-  let audioOnly = localStorage.getItem(KEY) === '1';
-  const player = () => document.querySelector('#movie_player');
-  // The Song/Video toggle says its mode in attributes (is-audio-playback-mode-selected,
-  // toggle-disabled). Turning audio only off goes back to the video only where this
-  // switched it to the song.
-  let switchedToSong = false;
-  const avToggle = () => {
-    const t = document.querySelector('ytmusic-av-toggle');
-    return t && !t.hasAttribute('toggle-disabled') ? t : null;
-  };
-  const preferSong = () => {
-    const t = avToggle();
-    if (t && t.getAttribute('is-audio-playback-mode-selected') !== 'true') {
-      t.querySelector('.song-button')?.click();
-      switchedToSong = true;
-    }
-  };
-  const backToVideo = () => {
-    const t = avToggle();
-    if (switchedToSong && t && t.getAttribute('is-video-playback-mode-selected') !== 'true') {
-      t.querySelector('.video-button')?.click();
-    }
-    switchedToSong = false;
-  };
-  // ---- Video quality, picked in the player bar and remembered. Auto lets the player choose
-  // up to 1080p: 4K (AV1 without a GPU) took 111% of a core and 575 MB, 1080p 5% and 271 MB.
-  // A fixed level is a range of one; audio only pins 144p whatever is picked.
-  const QKEY = 'ytmw-quality';
-  const QUALITIES = [
-    ['auto', 'Auto (máx. 1080p)'], ['hd2160', '4K (2160p)'], ['hd1440', '1440p'], ['hd1080', '1080p'],
-    ['hd720', '720p'], ['large', '480p'], ['medium', '360p'], ['small', '240p'], ['tiny', '144p'],
-  ];
-  let quality = localStorage.getItem(QKEY) || 'auto';
-  if (!QUALITIES.some(([k]) => k === quality)) quality = 'auto';
-  const setQuality = (p) => {
-    if (!p?.setPlaybackQualityRange) return;
-    if (audioOnly) p.setPlaybackQualityRange('tiny', 'tiny');
-    else if (quality === 'auto') p.setPlaybackQualityRange('tiny', 'hd1080');
-    else p.setPlaybackQualityRange(quality, quality);
-  };
-  const syncQualityPicker = () => {
-    const sel = document.getElementById('ytmw-quality');
-    if (!sel) return;
-    sel.value = audioOnly ? 'tiny' : quality;
-    sel.disabled = audioOnly;
-    sel.title = audioOnly ? 'Calidad de video: 144p mientras Solo audio está activado' : 'Calidad de video';
-  };
-
-  const apply = (why) => {
-    document.documentElement.classList.toggle('ytmw-audio-only', audioOnly);
-    const p = player();
-    setQuality(p);
-    if (audioOnly) preferSong();
-    else if (why === 'toggle') backToVideo();
-    syncQualityPicker();
-    const btn = document.getElementById('ytmw-audio-btn');
-    if (btn) {
-      btn.classList.toggle('on', audioOnly);
-      btn.title = audioOnly ? 'Solo audio: activado (Ctrl+Shift+A)' : 'Solo audio: desactivado (Ctrl+Shift+A)';
-    }
-    // a quality change shows only once what's buffered has played: look again later
-    if (why === 'toggle') setTimeout(() => {
-      const v = document.querySelector('ytmusic-player video');
-      post({ ev: 'audio-only-15s', on: audioOnly, quality: player()?.getPlaybackQuality?.() || '',
-             height: v?.videoHeight || 0, songMode: document.querySelector('ytmusic-av-toggle')?.getAttribute('playback-mode') || '' });
-    }, 15000);
-    if (why && (audioOnly || why !== 'new track')) setTimeout(() => {
-      const v = document.querySelector('ytmusic-player video');
-      const w = (sel) => Math.round(document.querySelector(sel)?.getBoundingClientRect().width ?? -1);
-      post({ ev: 'audio-only', on: audioOnly, why, api: !!p?.setPlaybackQualityRange,
-             quality: p?.getPlaybackQuality?.() || '', height: v?.videoHeight || 0,
-             playing: v ? !v.paused : null,
-             mainPanel: w('ytmusic-player-page #main-panel'), sidePanel: w('ytmusic-player-page #side-panel') });
-    }, 4000);
-  };
-  const toggle = () => {
-    audioOnly = !audioOnly;
-    localStorage.setItem(KEY, audioOnly ? '1' : '0');
-    apply('toggle');
-  };
-  const css = document.createElement('style');
-  // Audio only: the video's column shrinks to nothing (not display:none, which could stop
-  // the player) and Up next / Lyrics / Related take the whole width.
-  css.textContent = `
-    html.ytmw-audio-only ytmusic-player video { visibility: hidden !important; }
-    html.ytmw-audio-only ytmusic-player-page #main-panel {
-      flex: 0 0 0 !important; width: 0 !important; min-width: 0 !important; max-width: 0 !important;
-      margin: 0 !important; padding: 0 !important; overflow: hidden !important; visibility: hidden !important; }
-    html.ytmw-audio-only ytmusic-player-page #side-panel {
-      flex: 1 1 auto !important; width: auto !important; max-width: none !important; min-width: 0 !important;
-      margin-left: 0 !important; }
-    /* sidebar entries marked by hideUpgrade() */
-    ytmusic-guide-entry-renderer[ytmw-hidden] { display: none !important; }
-    /* YouTube Music shows the volume slider only while hovered; keep it on screen */
-    ytmusic-player-bar #volume-slider {
-      opacity: 1 !important; visibility: visible !important; pointer-events: auto !important;
-      width: 100px !important; flex: 0 0 100px !important; }
-    #ytmw-audio-btn { background: none; border: 0; cursor: pointer; color: #aaa; font: 500 13px Roboto, sans-serif;
-      padding: 6px 10px; margin: 0 4px; border-radius: 16px; white-space: nowrap; }
-    #ytmw-audio-btn:hover { background: rgba(255,255,255,.1); color: #fff; }
-    #ytmw-audio-btn.on { color: #fff; background: rgba(255,255,255,.18); }
-    #ytmw-quality { background: transparent; color: #aaa; border: 0; border-radius: 16px; cursor: pointer;
-      font: 500 13px Roboto, sans-serif; padding: 6px 8px; margin: 0 2px; outline: none; }
-    #ytmw-quality:hover:not(:disabled) { background: rgba(255,255,255,.1); color: #fff; }
-    #ytmw-quality:disabled { opacity: .45; cursor: default; }
-    #ytmw-quality option { background: #212121; color: #fff; }`;
-  const addButton = () => {
-    if (document.getElementById('ytmw-audio-btn')) return;
-    const host = document.querySelector('ytmusic-player-bar .right-controls-buttons');
-    if (!host) return;
-    const btn = document.createElement('button');
-    btn.id = 'ytmw-audio-btn';
-    btn.textContent = '♪ Solo audio';
-    btn.addEventListener('click', (e) => { e.stopPropagation(); toggle(); });
-    const sel = document.createElement('select');
-    sel.id = 'ytmw-quality';
-    for (const [value, label] of QUALITIES) sel.add(new Option(label, value));
-    sel.addEventListener('click', (e) => e.stopPropagation());
-    sel.addEventListener('change', (e) => {
-      e.stopPropagation();
-      quality = sel.value;
-      localStorage.setItem(QKEY, quality);
-      apply('quality');
-    });
-    host.prepend(sel);
-    host.prepend(btn);
-    apply();
-  };
-  // The sidebar's "Upgrade" entry (Premium offer, "Actualizar" in Spanish) has no link to
-  // match in CSS: its destination is in its data, browseId "SPunlimited". Mark it so the CSS
-  // hides it; the sidebar is redrawn (collapsed, expanded), so this runs again.
-  let upgradeReported = false;
-  const hideUpgrade = () => {
-    let hidden = 0;
-    for (const e of document.querySelectorAll('ytmusic-guide-entry-renderer:not([ytmw-hidden])')) {
-      const ep = (e.data || e.__data?.data)?.navigationEndpoint;
-      if (ep?.browseEndpoint?.browseId === 'SPunlimited') {
-        e.setAttribute('ytmw-hidden', '');
-        hidden++;
-      }
-    }
-    if (hidden && !upgradeReported) {
-      upgradeReported = true;
-      post({ ev: 'upgrade-entry', hidden });
-    }
-  };
-
-  document.addEventListener('DOMContentLoaded', () => {
-    document.head.appendChild(css);
-    // the player bar is drawn late and sometimes redrawn: put the button back if it goes
-    setInterval(addButton, 2000);
-    setInterval(hideUpgrade, 2000);
-    addButton();
-  });
-  document.addEventListener('keydown', (e) => {
-    if (e.ctrlKey && e.shiftKey && e.code === 'KeyA') { e.preventDefault(); toggle(); }
-  }, true);
-  // each new song or video: apply again (quality resets with every load)
-  document.addEventListener('loadedmetadata', (e) => {
-    if (e.target instanceof HTMLMediaElement) apply('new track');
-  }, true);
-
-  let t0 = 0;
-  const media = (e) => e.target instanceof HTMLMediaElement;
-  document.addEventListener('loadstart', (e) => { if (media(e)) t0 = performance.now(); }, true);
-  document.addEventListener('playing', (e) => {
-    if (!media(e) || !t0) return;
-    const ms = Math.round(performance.now() - t0);
-    t0 = 0;
-    const title = document.querySelector('ytmusic-player-bar .title')?.textContent?.trim() || '';
-    window.ipc.postMessage(JSON.stringify({ ev: 'start', ms, title }));
-  }, true);
-})();
-"#;
+const INIT_SCRIPT: &str = include_str!("page.js");
 
 fn data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -377,13 +187,168 @@ fn set_low_memory(webview: &WebView, low: bool) {
     }
 }
 
+/// Events the loop gets besides the window's: from the tray, its menu, the page, and a
+/// second launch asking this one to show itself.
+#[derive(Debug)]
+enum UserEvent {
+    Show,
+    Tray(TrayIconEvent),
+    Menu(MenuEvent),
+    Page(String),
+    Media(media::Button),
+}
+
+/// For callbacks that run outside the loop (tray, menu, message hook) to reach it.
+static PROXY: OnceLock<Mutex<EventLoopProxy<UserEvent>>> = OnceLock::new();
+
+fn send(event: UserEvent) {
+    let Some(proxy) = PROXY.get() else { return };
+    match proxy.lock() {
+        Ok(p) => {
+            if let Err(e) = p.send_event(event) {
+                log::warn!("event loop gone, event dropped: {e}");
+            }
+        }
+        Err(e) => log::warn!("event proxy poisoned: {e}"),
+    }
+}
+
+/// One copy at a time: a second launch asks the first to show itself and quits.
+mod single {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM, WPARAM};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, PostMessageW, RegisterWindowMessageW};
+    use windows::core::w;
+
+    /// A message only this app knows, broadcast to top-level windows (hidden ones too).
+    pub fn show_message() -> u32 {
+        unsafe { RegisterWindowMessageW(w!("ytm_webview.show-window")) }
+    }
+
+    /// The mutex while this is the only copy (keep it for the whole run), or None.
+    pub fn acquire() -> Option<HANDLE> {
+        let handle = match unsafe { CreateMutexW(None, true, w!("Local\\ytm_webview.single-instance")) } {
+            Ok(h) => h,
+            Err(e) => {
+                // can't tell: run anyway rather than refuse to start
+                log::warn!("single-instance mutex unavailable: {e}");
+                return Some(HANDLE::default());
+            }
+        };
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            if let Err(e) = unsafe { CloseHandle(handle) } {
+                log::debug!("closing the mutex handle: {e}");
+            }
+            None
+        } else {
+            Some(handle)
+        }
+    }
+
+    pub fn wake_running_copy() {
+        if let Err(e) = unsafe { PostMessageW(Some(HWND_BROADCAST), show_message(), WPARAM(0), LPARAM(0)) } {
+            log::warn!("couldn't reach the running copy: {e}");
+        }
+    }
+}
+
+/// The tray icon's menu items, kept to tell which was clicked and to update their text.
+struct TrayMenu {
+    show: MenuItem,
+    play: MenuItem,
+    next: MenuItem,
+    prev: MenuItem,
+    mini: MenuItem,
+    close_to_tray: CheckMenuItem,
+    quit: MenuItem,
+}
+
+fn build_tray(close_to_tray: bool) -> Result<(TrayIcon, TrayMenu)> {
+    let items = TrayMenu {
+        show: MenuItem::new("Mostrar YT Music", true, None),
+        play: MenuItem::new("Reproducir / Pausar", true, None),
+        next: MenuItem::new("Siguiente", true, None),
+        prev: MenuItem::new("Anterior", true, None),
+        mini: MenuItem::new("Mini reproductor", true, None),
+        close_to_tray: CheckMenuItem::new("Cerrar a la bandeja", true, close_to_tray, None),
+        quit: MenuItem::new("Salir", true, None),
+    };
+    let menu = Menu::new();
+    let sep = || PredefinedMenuItem::separator();
+    menu.append_items(&[
+        &items.show,
+        &sep(),
+        &items.play,
+        &items.next,
+        &items.prev,
+        &sep(),
+        &items.mini,
+        &items.close_to_tray,
+        &sep(),
+        &items.quit,
+    ])?;
+    let icon = tray_icon::Icon::from_resource(1, None).context("tray icon from the exe's resources")?;
+    let tray = TrayIconBuilder::new()
+        .with_icon(icon)
+        .with_tooltip("YT Music")
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .build()
+        .context("creating the tray icon")?;
+    Ok((tray, items))
+}
+
+fn run_js(webview: &WebView, js: &str) {
+    if let Err(e) = webview.evaluate_script(js) {
+        log::warn!("page command failed ({js}): {e}");
+    }
+}
+
+/// The saved place still lands on a screen (a monitor may be gone since).
+fn on_screen<T>(event_loop: &tao::event_loop::EventLoop<T>, g: &state::Geometry) -> bool {
+    let (px, py) = (g.x + 100, g.y + 30);
+    event_loop.available_monitors().any(|m| {
+        let (p, s) = (m.position(), m.size());
+        px >= p.x && py >= p.y && px < p.x + s.width as i32 && py < p.y + s.height as i32
+    })
+}
+
+/// Size of the mini player: the player bar's own height, wide enough for its controls.
+const MINI_SIZE: LogicalSize<f64> = LogicalSize::new(760.0, 72.0);
+const MIN_SIZE: LogicalSize<f64> = LogicalSize::new(480.0, 360.0);
+
 fn main() -> Result<()> {
     let dir = data_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+
+    // before the log: opening it truncates the running copy's log
+    let Some(_instance) = single::acquire() else {
+        single::wake_running_copy();
+        return Ok(());
+    };
     init_log(&dir);
     log::info!("ytm_webview {} starting, data in {}", env!("CARGO_PKG_VERSION"), dir.display());
+    let mut settings = state::Settings::load(&dir);
 
-    let event_loop = EventLoopBuilder::new().build();
+    let show_msg = single::show_message();
+    let mut builder = EventLoopBuilder::<UserEvent>::with_user_event();
+    builder.with_msg_hook(move |msg| {
+        let msg = unsafe { &*(msg as *const windows::Win32::UI::WindowsAndMessaging::MSG) };
+        if msg.message == show_msg {
+            send(UserEvent::Show);
+            true
+        } else {
+            false
+        }
+    });
+    let event_loop = builder.build();
+    if PROXY.set(Mutex::new(event_loop.create_proxy())).is_err() {
+        log::warn!("event proxy was already set");
+    }
+    TrayIconEvent::set_event_handler(Some(|e| send(UserEvent::Tray(e))));
+    // (muda takes an Arc'd handler; tray-icon a plain closure)
+    let _ = MenuEvent::set_event_handler(Some(std::sync::Arc::new(|e: MenuEvent| send(UserEvent::Menu(e)))));
+
     // the exe's own icon (resource 1, see build.rs) for the title bar and taskbar
     let icon = match Icon::from_resource(1, None) {
         Ok(i) => Some(i),
@@ -392,13 +357,22 @@ fn main() -> Result<()> {
             None
         }
     };
-    let window = WindowBuilder::new()
+    let mut wb = WindowBuilder::new()
         .with_title("YT Music")
         .with_window_icon(icon)
         .with_inner_size(LogicalSize::new(1280.0, 800.0))
-        .with_min_inner_size(LogicalSize::new(480.0, 360.0))
-        .build(&event_loop)
-        .context("creating the window")?;
+        .with_min_inner_size(MIN_SIZE);
+    match settings.window {
+        Some(g) if on_screen(&event_loop, &g) => {
+            wb = wb
+                .with_position(PhysicalPosition::new(g.x, g.y))
+                .with_inner_size(PhysicalSize::new(g.width, g.height))
+                .with_maximized(g.maximized);
+        }
+        Some(g) => log::info!("saved window place {g:?} is off every screen: default place"),
+        None => {}
+    }
+    let window = wb.build(&event_loop).context("creating the window")?;
 
     let mut context = WebContext::new(Some(dir.join("webview")));
     let webview = WebViewBuilder::new_with_web_context(&mut context)
@@ -423,10 +397,7 @@ fn main() -> Result<()> {
             }
             wry::NewWindowResponse::Deny
         })
-        .with_ipc_handler(|req| {
-            let body = req.body();
-            log::info!("page: {body}");
-        })
+        .with_ipc_handler(|req| send(UserEvent::Page(req.body().clone())))
         .build(&window)
         .context("creating the WebView2 view (is the WebView2 runtime installed?)")?;
 
@@ -434,22 +405,284 @@ fn main() -> Result<()> {
         log::error!("ad blocking unavailable: {e}");
     }
 
-    let mut minimized = false;
+    // without a tray the app still works; closing then quits, as there'd be no way back
+    let tray = match build_tray(settings.close_to_tray) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            log::error!("no tray icon: {e:#}");
+            None
+        }
+    };
+
+    let media = match media::Media::new(window.hwnd(), |b| send(UserEvent::Media(b))) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            log::error!("no Windows media panel / media keys: {e}");
+            None
+        }
+    };
+
+    let mut app = App {
+        media,
+        window,
+        webview,
+        tray,
+        dir,
+        normal: settings.window,
+        hidden: false,
+        minimized: false,
+        mini: None,
+    };
+    app.track_geometry();
+
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                log::info!("closing; {} requests blocked this session", BLOCKED_COUNT.load(Relaxed));
-                *flow = ControlFlow::Exit;
-            }
-            Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
-                let now = window.is_minimized();
-                if now != minimized {
-                    minimized = now;
-                    set_low_memory(&webview, now);
+                if settings.close_to_tray && app.tray.is_some() {
+                    app.hide();
+                    app.save(&mut settings);
+                } else {
+                    app.quit(&mut settings, flow);
                 }
             }
+            Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
+                let now = app.window.is_minimized();
+                if now != app.minimized {
+                    app.minimized = now;
+                    set_low_memory(&app.webview, now);
+                }
+                app.track_geometry();
+            }
+            Event::WindowEvent { event: WindowEvent::Moved(_), .. } => app.track_geometry(),
+            Event::UserEvent(UserEvent::Show) => app.show(),
+            Event::UserEvent(UserEvent::Tray(TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            })) => {
+                if app.hidden || app.minimized {
+                    app.show();
+                } else {
+                    app.hide();
+                }
+            }
+            Event::UserEvent(UserEvent::Tray(_)) => {}
+            Event::UserEvent(UserEvent::Menu(e)) => app.menu(&e, &mut settings, flow),
+            Event::UserEvent(UserEvent::Page(body)) => app.page(&body),
+            Event::UserEvent(UserEvent::Media(b)) => run_js(
+                &app.webview,
+                match b {
+                    media::Button::PlayPause => "window.__ytmw?.playPause()",
+                    media::Button::Next => "window.__ytmw?.next()",
+                    media::Button::Previous => "window.__ytmw?.prev()",
+                },
+            ),
             _ => {}
         }
     });
+}
+
+struct App {
+    media: Option<media::Media>,
+    window: tao::window::Window,
+    webview: WebView,
+    tray: Option<(TrayIcon, TrayMenu)>,
+    dir: PathBuf,
+    /// Place and size of the window when last neither maximized, minimized nor mini.
+    normal: Option<state::Geometry>,
+    /// Hidden to the tray.
+    hidden: bool,
+    minimized: bool,
+    /// While the mini player is on: whether the window was maximized before.
+    mini: Option<bool>,
+}
+
+impl App {
+    fn track_geometry(&mut self) {
+        let w = &self.window;
+        if self.hidden || self.mini.is_some() || w.is_minimized() || w.is_maximized() {
+            return;
+        }
+        let (Ok(pos), size) = (w.outer_position(), w.inner_size()) else { return };
+        self.normal = Some(state::Geometry {
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
+            maximized: false,
+        });
+    }
+
+    fn save(&self, settings: &mut state::Settings) {
+        let maximized = self.mini.unwrap_or_else(|| self.window.is_maximized());
+        settings.window = self.normal.map(|g| state::Geometry { maximized, ..g });
+        settings.save(&self.dir);
+    }
+
+    /// To the tray: the music keeps playing, the page stops drawing, memory is trimmed.
+    fn hide(&mut self) {
+        if self.hidden {
+            return;
+        }
+        self.track_geometry();
+        self.window.set_visible(false);
+        if let Err(e) = self.webview.set_visible(false) {
+            log::warn!("couldn't hide the view: {e}");
+        }
+        set_low_memory(&self.webview, true);
+        self.hidden = true;
+        log::info!("hidden to the tray");
+    }
+
+    fn show(&mut self) {
+        if self.hidden {
+            self.window.set_visible(true);
+            if let Err(e) = self.webview.set_visible(true) {
+                log::warn!("couldn't show the view: {e}");
+            }
+            self.hidden = false;
+        }
+        if self.window.is_minimized() {
+            self.window.set_minimized(false);
+        }
+        set_low_memory(&self.webview, false);
+        self.minimized = false;
+        self.window.set_focus();
+    }
+
+    fn quit(&mut self, settings: &mut state::Settings, flow: &mut ControlFlow) {
+        self.save(settings);
+        log::info!("quitting; {} requests blocked this session", BLOCKED_COUNT.load(Relaxed));
+        *flow = ControlFlow::Exit;
+    }
+
+    /// The page turned the mini player on or off: size the window to match.
+    fn set_mini(&mut self, on: bool) {
+        if on && self.mini.is_none() {
+            self.track_geometry();
+        }
+        let w = &self.window;
+        match (on, self.mini) {
+            (true, None) => {
+                self.mini = Some(w.is_maximized());
+                w.set_maximized(false);
+                w.set_min_inner_size(None::<LogicalSize<f64>>);
+                w.set_inner_size(MINI_SIZE);
+                w.set_always_on_top(true);
+                log::info!("mini player on");
+            }
+            (false, Some(was_maximized)) => {
+                self.mini = None;
+                w.set_always_on_top(false);
+                w.set_min_inner_size(Some(MIN_SIZE));
+                match self.normal {
+                    Some(g) => {
+                        w.set_inner_size(PhysicalSize::new(g.width, g.height));
+                        w.set_outer_position(PhysicalPosition::new(g.x, g.y));
+                    }
+                    None => w.set_inner_size(LogicalSize::new(1280.0, 800.0)),
+                }
+                if was_maximized {
+                    w.set_maximized(true);
+                }
+                log::info!("mini player off");
+            }
+            _ => {}
+        }
+    }
+
+    fn menu(&mut self, e: &MenuEvent, settings: &mut state::Settings, flow: &mut ControlFlow) {
+        enum Action {
+            Show,
+            Js(&'static str),
+            Mini,
+            CloseToTray(bool),
+            Quit,
+        }
+        // decide first, so the borrow of the menu items ends before acting on self
+        let action = {
+            let Some((_, items)) = &self.tray else { return };
+            let id = e.id();
+            if id == items.show.id() {
+                Action::Show
+            } else if id == items.play.id() {
+                Action::Js("window.__ytmw?.playPause()")
+            } else if id == items.next.id() {
+                Action::Js("window.__ytmw?.next()")
+            } else if id == items.prev.id() {
+                Action::Js("window.__ytmw?.prev()")
+            } else if id == items.mini.id() {
+                Action::Mini
+            } else if id == items.close_to_tray.id() {
+                Action::CloseToTray(items.close_to_tray.is_checked())
+            } else if id == items.quit.id() {
+                Action::Quit
+            } else {
+                return;
+            }
+        };
+        match action {
+            Action::Show => self.show(),
+            Action::Js(js) => run_js(&self.webview, js),
+            Action::Mini => {
+                self.show();
+                run_js(&self.webview, "window.__ytmw?.toggleMini()");
+            }
+            Action::CloseToTray(on) => {
+                settings.close_to_tray = on;
+                self.save(settings);
+                log::info!("close to tray: {on}");
+            }
+            Action::Quit => self.quit(settings, flow),
+        }
+    }
+
+    /// A message from the page script.
+    fn page(&mut self, body: &str) {
+        let msg: serde_json::Value = match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("page message isn't JSON ({e}): {body}");
+                return;
+            }
+        };
+        let text = |k: &str| msg.get(k).and_then(|v| v.as_str()).unwrap_or("");
+        match text("ev") {
+            "mini" => self.set_mini(msg.get("on").and_then(|v| v.as_bool()).unwrap_or(false)),
+            "meta" => {
+                let (title, artist) = (text("title"), text("artist"));
+                log::info!("now playing: {artist} - {title}");
+                if let Some(m) = &self.media {
+                    if let Err(e) = m.set_track(title, artist, text("album"), text("art")) {
+                        log::warn!("media panel track: {e}");
+                    }
+                }
+                if let Some((tray, _)) = &self.tray {
+                    // Windows cuts tray tips at 127 characters
+                    let tip: String = format!("YT Music\n{artist} – {title}").chars().take(127).collect();
+                    if let Err(e) = tray.set_tooltip(Some(tip)) {
+                        log::warn!("tray tooltip: {e}");
+                    }
+                }
+            }
+            "state" => {
+                let playing = text("state") == "playing";
+                if let Some((_, items)) = &self.tray {
+                    items.play.set_text(if playing { "Pausar" } else { "Reproducir" });
+                }
+                if let Some(m) = &self.media {
+                    if let Err(e) = m.set_playing(playing) {
+                        log::warn!("media panel state: {e}");
+                    }
+                }
+                log::debug!("playback state: {}", text("state"));
+            }
+            "start" => log::info!(
+                "song started: {body}; requests blocked so far: {}",
+                BLOCKED_COUNT.load(Relaxed)
+            ),
+            _ => log::info!("page: {body}"),
+        }
+    }
 }
